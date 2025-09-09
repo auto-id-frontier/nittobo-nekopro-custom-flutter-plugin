@@ -25,6 +25,7 @@ class CameraCaptureCallback extends CaptureCallback {
   private CameraState cameraState;
   private final CaptureTimeoutsWrapper captureTimeouts;
   private final CameraCaptureProperties captureProps;
+  private Integer lastAfState; // 最新のAF状態を保持
 
   // Lookup keys for state; overrideable for unit tests since Mockito can't mock them.
   @VisibleForTesting @NonNull
@@ -79,6 +80,7 @@ class CameraCaptureCallback extends CaptureCallback {
   private void process(CaptureResult result) {
     Integer aeState = result.get(aeStateKey);
     Integer afState = result.get(afStateKey);
+    lastAfState = afState; // 最新のAF状態を更新
 
     // Update capture properties
     if (result instanceof TotalCaptureResult) {
@@ -139,7 +141,9 @@ class CameraCaptureCallback extends CaptureCallback {
       case STATE_WAITING_PRECAPTURE_DONE:
         {
           // CONTROL_AE_STATE can be null on some devices
-          if (aeState == null || aeState != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+          if (afState != null && 
+              (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+              afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED)) {
             cameraStateListener.onConverged();
           } else if (captureTimeouts.getPreCaptureMetering().getIsExpired()) {
             Log.w(
@@ -175,6 +179,10 @@ class CameraCaptureCallback extends CaptureCallback {
       @NonNull CaptureRequest request,
       @NonNull TotalCaptureResult result) {
     process(result);
+  }
+
+  public Integer getLastAfState() {
+    return lastAfState;
   }
 
   /** An interface that describes the different state changes implementers can be informed about. */
