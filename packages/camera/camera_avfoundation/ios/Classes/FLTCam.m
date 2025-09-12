@@ -102,7 +102,22 @@ static FlutterError *FlutterErrorFromNSError(NSError *error) {
 @property(nonatomic, copy) VideoDimensionsForFormat videoDimensionsForFormat;
 /// A wrapper for AVCaptureDevice creation to allow for dependency injection in tests.
 @property(nonatomic, copy) CaptureDeviceFactory captureDeviceFactory;
-
+// 以下独自追加変数
+@property(assign, nonatomic) BOOL isUsingUltraWideForMacro;
+@property(strong, nonatomic) AVCaptureDevice *originalWideCamera;
+@property(nonatomic, assign) NSTimeInterval lastSwitchTimestamp;
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *lensSamples;
+@property(nonatomic, assign) NSInteger maxLensSamples;
+@property(nonatomic, assign) NSInteger consecutiveBelowEnter;
+@property(nonatomic, assign) NSInteger consecutiveAboveExit;
+@property(nonatomic, assign) CGFloat enterThreshold;
+@property(nonatomic, assign) CGFloat staticExitThreshold;
+@property(nonatomic, assign) CGFloat dynamicExitThreshold;
+@property(nonatomic, assign) NSTimeInterval switchCooldown;
+@property(nonatomic, assign) CGFloat lastSwitchLensPosition;
+@property(nonatomic, assign) BOOL hasUltraWideCamera;
+@property(nonatomic, assign) CGFloat correctionZoom;
+@property(nonatomic, assign) BOOL cameraChangeLock;
 /// Reports the given error message to the Dart side of the plugin.
 ///
 /// Can be called from any thread.
@@ -183,7 +198,39 @@ NSString *const errorMethod = @"error";
   _videoFormat = kCVPixelFormatType_32BGRA;
   _inProgressSavePhotoDelegates = [NSMutableDictionary dictionary];
   _fileFormat = FCPPlatformImageFileFormatJpeg;
+  _captureSession = videoCaptureSession;  // 新規生成しない
+  _previewLayer = [AVCaptureVideoPreviewLayer layerWithSession:_captureSession];
+  _previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+  _isUsingUltraWideForMacro = NO;
+  _originalWideCamera = nil;
 
+  self.lensSamples = [NSMutableArray array];
+  self.maxLensSamples = 6;
+  self.consecutiveBelowEnter = 0;
+  self.consecutiveAboveExit = 0;
+  self.enterThreshold = 0.20;       // フォーカスが近いと判断する閾値
+  self.staticExitThreshold = 0.75;  // フォーカスが遠いと判断する閾値（静的）
+  self.dynamicExitThreshold = self.staticExitThreshold;  // フォーカスが遠いと判断する閾値（動的）
+  self.switchCooldown = 0.8;
+  self.lastSwitchTimestamp = 0;
+  self.lastSwitchLensPosition = NAN;
+  self.hasUltraWideCamera = ([self findCameraWithType:AVCaptureDeviceTypeBuiltInUltraWideCamera
+                                             position:AVCaptureDevicePositionBack] != nil);
+
+  if (self.hasUltraWideCamera) {
+    AVCaptureDevice *wideDevice = [self findCameraWithType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                  position:AVCaptureDevicePositionBack];
+    AVCaptureDevice *ultraWideDevice =
+        [self findCameraWithType:AVCaptureDeviceTypeBuiltInUltraWideCamera
+                        position:AVCaptureDevicePositionBack];
+    CGFloat wideFocal = wideDevice.activeFormat.videoFieldOfView * M_PI / 180.0;  // 例: 26mm 相当
+    CGFloat ultraFocal =
+        ultraWideDevice.activeFormat.videoFieldOfView * M_PI / 180.0;  // 例: 13mm 相当
+
+    self.correctionZoom = tan(ultraFocal / 2.0) / tan(wideFocal / 2.0);
+  } else {
+    self.correctionZoom = 1.0;
+  }
   // To limit memory consumption, limit the number of frames pending processing.
   // After some testing, 4 was determined to be the best maximum value.
   // https://github.com/flutter/plugins/pull/4520#discussion_r766335637
@@ -580,6 +627,8 @@ NSString *const errorMethod = @"error";
     if (_onFrameAvailable) {
       _onFrameAvailable();
     }
+
+    [self onLensPositionUpdate:self.captureDevice];
   }
   if (!CMSampleBufferDataIsReady(sampleBuffer)) {
     [self reportErrorMessage:@"sample buffer is not ready. Skipping sample"];
@@ -1335,4 +1384,389 @@ NSString *const errorMethod = @"error";
   });
 }
 
+- (void)switchToUltraWideCameraAndAdjustZoom {
+  AVCaptureDevice *ultraWideDevice =
+      [self findCameraWithType:AVCaptureDeviceTypeBuiltInUltraWideCamera
+                      position:AVCaptureDevicePositionBack];
+  if (!ultraWideDevice) {
+    NSLog(@"[MacroMode] UltraWide camera not available");
+    return;
+  }
+
+  if ([self.captureDevice.deviceType isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera]) {
+    self.originalWideCamera = self.captureDevice;
+  }
+
+  dispatch_async(_captureSessionQueue, ^{
+    NSError *error = nil;
+    AVCaptureDeviceInput *newInput = [AVCaptureDeviceInput deviceInputWithDevice:ultraWideDevice
+                                                                           error:&error];
+    if (!newInput) {
+      NSLog(@"[MacroMode] Failed to create UltraWide input: %@", error);
+      return;
+    }
+
+    BOOL wasRunning = self->_captureSession.isRunning;
+    if (wasRunning) {
+      [self->_captureSession stopRunning];
+    }
+
+    [self->_captureSession beginConfiguration];
+
+    // **修正点1: 既存の接続とVideoDataOutputを正しく削除・再作成**
+    // 既存のビデオ入力と出力の接続を削除
+    AVCaptureDeviceInput *currentVideoInput = nil;
+    for (AVCaptureInput *input in [self->_captureSession.inputs copy]) {
+      if ([input isKindOfClass:[AVCaptureDeviceInput class]]) {
+        AVCaptureDeviceInput *deviceInput = (AVCaptureDeviceInput *)input;
+        if ([deviceInput.device hasMediaType:AVMediaTypeVideo]) {
+          currentVideoInput = deviceInput;
+          [self->_captureSession removeInput:deviceInput];
+        }
+      }
+    }
+
+    // **修正点2: VideoDataOutputも再作成**
+    if (self->_captureVideoOutput) {
+      [self->_captureVideoOutput setSampleBufferDelegate:nil queue:nil];
+      [self->_captureSession removeOutput:self->_captureVideoOutput];
+    }
+
+    // 新しいVideoDataOutputを作成
+    self->_captureVideoOutput = [AVCaptureVideoDataOutput new];
+    self->_captureVideoOutput.videoSettings =
+        @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(self->_videoFormat)};
+    [self->_captureVideoOutput setAlwaysDiscardsLateVideoFrames:YES];
+    [self->_captureVideoOutput setSampleBufferDelegate:self queue:self->_captureSessionQueue];
+
+    // 新しい入力を追加
+    if ([self->_captureSession canAddInput:newInput]) {
+      [self->_captureSession addInput:newInput];
+      self->_captureDevice = ultraWideDevice;
+      self->_captureVideoInput = newInput;
+      self.lastSwitchLensPosition = ultraWideDevice.lensPosition;
+      self.cameraChangeLock = true;
+    }
+
+    // 新しい出力を追加
+    if ([self->_captureSession canAddOutput:self->_captureVideoOutput]) {
+      [self->_captureSession addOutput:self->_captureVideoOutput];
+    }
+
+    // **修正点3: 新しい接続を明示的に作成**
+    AVCaptureConnection *newConnection =
+        [AVCaptureConnection connectionWithInputPorts:newInput.ports
+                                               output:self->_captureVideoOutput];
+    if ([self->_captureSession canAddConnection:newConnection]) {
+      [self->_captureSession addConnection:newConnection];
+
+      // フロントカメラの場合はミラーリング設定
+      if ([ultraWideDevice position] == AVCaptureDevicePositionFront) {
+        newConnection.videoMirrored = YES;
+      }
+    }
+
+    [self->_captureSession commitConfiguration];
+    [self configureDeviceForMacroMode:ultraWideDevice];
+    [self updateOrientation];
+
+    if (wasRunning) {
+      [self->_captureSession startRunning];
+    }
+  });
+}
+
+- (void)switchToWideCameraAndResetZoom {
+  AVCaptureDevice *wideDevice = self.originalWideCamera;
+  if (!wideDevice) {
+    wideDevice = [self findCameraWithType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                 position:AVCaptureDevicePositionBack];
+  }
+
+  if (!wideDevice) {
+    NSLog(@"[MacroMode] Wide camera not available");
+    return;
+  }
+
+  dispatch_async(_captureSessionQueue, ^{
+    NSError *error = nil;
+    AVCaptureDeviceInput *newInput = [AVCaptureDeviceInput deviceInputWithDevice:wideDevice
+                                                                           error:&error];
+    if (!newInput) {
+      NSLog(@"[MacroMode] Failed to create Wide input: %@", error);
+      return;
+    }
+
+    BOOL wasRunning = self->_captureSession.isRunning;
+    if (wasRunning) {
+      [self->_captureSession stopRunning];
+    }
+
+    [self->_captureSession beginConfiguration];
+
+    // 既存のビデオ入力を削除
+    for (AVCaptureInput *input in [self->_captureSession.inputs copy]) {
+      if ([input isKindOfClass:[AVCaptureDeviceInput class]]) {
+        AVCaptureDeviceInput *deviceInput = (AVCaptureDeviceInput *)input;
+        if ([deviceInput.device hasMediaType:AVMediaTypeVideo]) {
+          [self->_captureSession removeInput:deviceInput];
+        }
+      }
+    }
+
+    // VideoDataOutputも再作成
+    if (self->_captureVideoOutput) {
+      [self->_captureVideoOutput setSampleBufferDelegate:nil queue:nil];
+      [self->_captureSession removeOutput:self->_captureVideoOutput];
+    }
+
+    // 新しいVideoDataOutputを作成
+    self->_captureVideoOutput = [AVCaptureVideoDataOutput new];
+    self->_captureVideoOutput.videoSettings =
+        @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(self->_videoFormat)};
+    [self->_captureVideoOutput setAlwaysDiscardsLateVideoFrames:YES];
+    [self->_captureVideoOutput setSampleBufferDelegate:self queue:self->_captureSessionQueue];
+
+    // 新しい入力と出力を追加
+    if ([self->_captureSession canAddInput:newInput]) {
+      [self->_captureSession addInput:newInput];
+      self->_captureDevice = wideDevice;
+      self->_captureVideoInput = newInput;
+      self.lastSwitchLensPosition = wideDevice.lensPosition;
+      self.cameraChangeLock = true;
+    }
+
+    if ([self->_captureSession canAddOutput:self->_captureVideoOutput]) {
+      [self->_captureSession addOutput:self->_captureVideoOutput];
+    }
+
+    // 新しい接続を作成
+    AVCaptureConnection *newConnection =
+        [AVCaptureConnection connectionWithInputPorts:newInput.ports
+                                               output:self->_captureVideoOutput];
+    if ([self->_captureSession canAddConnection:newConnection]) {
+      [self->_captureSession addConnection:newConnection];
+
+      if ([wideDevice position] == AVCaptureDevicePositionFront) {
+        newConnection.videoMirrored = YES;
+      }
+    }
+
+    [self->_captureSession commitConfiguration];
+    [self configureDeviceForNormalMode:wideDevice];
+    [self updateOrientation];
+
+    if (wasRunning) {
+      [self->_captureSession startRunning];
+    }
+  });
+}
+
+- (void)configureDeviceForMacroMode:(AVCaptureDevice *)device {
+  NSError *error = nil;
+  if (![device lockForConfiguration:&error]) {
+    NSLog(@"[MacroMode] Failed to lock device for macro configuration: %@", error);
+    return;
+  }
+
+  // マクロ撮影用設定
+
+  // 1. ズーム（超広角の最小ズーム = 最も広い画角）
+  if (device.minAvailableVideoZoomFactor <= device.maxAvailableVideoZoomFactor) {
+    //        device.videoZoomFactor = device.minAvailableVideoZoomFactor;
+    device.videoZoomFactor = self.correctionZoom;
+    NSLog(@"[MacroMode] Zoom set to minimum: %.2f", device.videoZoomFactor);
+  }
+
+  // 2. フォーカス（近距離優先）
+  // AF範囲制限（近距離優先）
+  if ([device isAutoFocusRangeRestrictionSupported]) {
+    device.autoFocusRangeRestriction = AVCaptureAutoFocusRangeRestrictionNear;
+    NSLog(@"[MacroMode] AutoFocus range set to NEAR");
+  }
+  if ([device isFocusModeSupported:AVCaptureFocusModeAutoFocus]) {
+    device.focusMode = AVCaptureFocusModeAutoFocus;
+  }
+  if ([device isFocusModeSupported:AVCaptureFocusModeContinuousAutoFocus]) {
+    device.focusMode = AVCaptureFocusModeContinuousAutoFocus;
+    if ([device isFocusPointOfInterestSupported]) {
+      device.focusPointOfInterest = CGPointMake(0.5, 0.5);
+    }
+    NSLog(@"[MacroMode] Focus mode set to continuous auto focus (with reset)");
+  }
+
+  // 3. 露出（マクロ撮影用に最適化）
+  if ([device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
+    device.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
+    if ([device isExposurePointOfInterestSupported]) {
+      device.exposurePointOfInterest = CGPointMake(0.5, 0.5);
+    }
+  }
+
+  // 4. ホワイトバランス
+  if ([device isWhiteBalanceModeSupported:AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance]) {
+    device.whiteBalanceMode = AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance;
+  }
+
+  [device unlockForConfiguration];
+  NSLog(@"[MacroMode] Device configured for macro photography");
+}
+
+- (void)configureDeviceForNormalMode:(AVCaptureDevice *)device {
+  NSError *error = nil;
+  if (![device lockForConfiguration:&error]) {
+    NSLog(@"[MacroMode] Failed to lock device for normal configuration: %@", error);
+    return;
+  }
+
+  // 通常撮影用設定
+  device.videoZoomFactor = 1.0;
+
+  // 既存のフォーカスモード適用
+  [self applyFocusMode:self.focusMode onDevice:device];
+
+  // 既存の露出モード適用（FLTCamの既存メソッドを使用）
+  if ([device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
+    device.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
+  }
+
+  [device unlockForConfiguration];
+  NSLog(@"[MacroMode] Device configured for normal photography");
+}
+
+// ユーティリティ：指定カメラを取得
+- (AVCaptureDevice *)findCameraWithType:(AVCaptureDeviceType)type
+                               position:(AVCaptureDevicePosition)position {
+  AVCaptureDeviceDiscoverySession *discovery =
+      [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[ type ]
+                                                             mediaType:AVMediaTypeVideo
+                                                              position:position];
+  return discovery.devices.firstObject;
+}
+
+- (void)onLensPositionUpdate:(AVCaptureDevice *)device {
+  CGFloat pos = device.lensPosition;
+
+  // Cooldown guard
+  CFTimeInterval now = CACurrentMediaTime();
+  if (now - self.lastSwitchTimestamp < self.switchCooldown) {
+    NSLog(@"[MacroHyst] In cooldown (%.2f sec left)",
+          self.switchCooldown - (now - self.lastSwitchTimestamp));
+    return;
+  }
+
+  CGFloat minDelta = 0.05;  // デッドバンド閾値（例: 0.05 = 5%程度）
+  if (fabs(pos - self.lastSwitchLensPosition) < minDelta && _cameraChangeLock) {
+    return;  // まだ十分動いていないので切り替え判定しない
+  }
+
+  self.cameraChangeLock = false;
+
+  @synchronized(self.lensSamples) {
+    [self.lensSamples addObject:@(pos)];
+    if (self.lensSamples.count > self.maxLensSamples) {
+      [self.lensSamples removeObjectAtIndex:0];
+    }
+  }
+
+  CGFloat sum = 0;
+  @synchronized(self.lensSamples) {
+    for (NSNumber *sample in self.lensSamples) {
+      sum += sample.floatValue;
+    }
+  }
+
+  CGFloat avg = (self.lensSamples.count > 0) ? (sum / self.lensSamples.count) : pos;
+
+  // Debug
+  NSLog(@"[MacroHyst] lens pos=%.3f avg=%.3f isAdj=%d usingUltra=%d", pos, avg,
+        device.isAdjustingFocus, (int)self.isUsingUltraWideForMacro);
+
+  // decide thresholds depending on current camera
+  if (!self.isUsingUltraWideForMacro) {
+    // condition to switch to UltraWide: require N consecutive avg < enter and focus stable
+    if (avg < self.enterThreshold && !device.isAdjustingFocus) {
+      self.consecutiveBelowEnter += 1;
+    } else {
+      self.consecutiveBelowEnter = 0;
+    }
+
+    if (self.consecutiveBelowEnter >= 2) {  // require 2 consecutive samples
+      NSLog(@"[MacroHyst] Trigger switch to UltraWide (avg=%.3f)", avg);
+      [self switchToUltraWideCameraAndAdjustZoom];
+      self.isUsingUltraWideForMacro = YES;
+      self.lastSwitchTimestamp = now;
+
+      self.dynamicExitThreshold = MAX(self.staticExitThreshold, avg + 0.25);
+      self.consecutiveBelowEnter = 0;
+      self.consecutiveAboveExit = 0;
+      self.lastSwitchLensPosition = NAN;
+    }
+  } else {
+    // condition to switch back to Wide: require N consecutive avg > exit
+    if (avg > self.dynamicExitThreshold && !device.isAdjustingFocus) {
+      self.consecutiveAboveExit += 1;
+    } else {
+      self.consecutiveAboveExit = 0;
+    }
+
+    if (self.consecutiveAboveExit >= 2) {  // require 2 consecutive samples
+      NSLog(@"[MacroHyst] Trigger switch back to Wide (avg=%.3f)", avg);
+      [self switchToWideCameraAndResetZoom];
+      self.isUsingUltraWideForMacro = NO;
+      self.lastSwitchTimestamp = now;
+
+      self.dynamicExitThreshold = self.staticExitThreshold;
+      self.consecutiveAboveExit = 0;
+      self.consecutiveBelowEnter = 0;
+      self.lastSwitchLensPosition = NAN;
+    }
+  }
+}
+
+#pragma mark - KVOによる監視（オプション）
+
+- (void)startMonitoringForMacroMode {
+  // lensPositionの変更を監視
+  [self.captureDevice addObserver:self
+                       forKeyPath:@"lensPosition"
+                          options:NSKeyValueObservingOptionNew
+                          context:nil];
+
+  [self.captureDevice addObserver:self
+                       forKeyPath:@"adjustingFocus"
+                          options:NSKeyValueObservingOptionNew
+                          context:nil];
+}
+
+- (void)stopMonitoringForMacroMode {
+  @try {
+    [self.captureDevice removeObserver:self forKeyPath:@"lensPosition"];
+    [self.captureDevice removeObserver:self forKeyPath:@"adjustingFocus"];
+  } @catch (NSException *exception) {
+    // 既に削除済みの場合のエラーを無視
+    NSLog(@"[MacroMode] Observer removal failed: %@", exception.reason);
+  }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+  if ([keyPath isEqualToString:@"lensPosition"] || [keyPath isEqualToString:@"adjustingFocus"]) {
+    // メインスレッドで判定・切替を実行
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self onLensPositionUpdate:self.captureDevice];
+    });
+  }
+}
+
+#pragma mark - クリーンアップ
+
+// dealloc または close メソッドに追加
+- (void)cleanupMacroMode {
+  [self stopMonitoringForMacroMode];
+  self.originalWideCamera = nil;
+  self.isUsingUltraWideForMacro = NO;
+}
 @end

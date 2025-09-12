@@ -30,6 +30,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(assign, nonatomic) FCPPlatformImageFileFormat fileFormat;
 @property(assign, nonatomic) CGFloat minimumAvailableZoomFactor;
 @property(assign, nonatomic) CGFloat maximumAvailableZoomFactor;
+@property (nonatomic, strong) AVCaptureSession *captureSession;
+@property (nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
 
 /// Initializes an `FLTCam` instance.
 /// @param cameraName a name used to uniquely identify the camera.
@@ -115,6 +117,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setZoomLevel:(CGFloat)zoom withCompletion:(void (^)(FlutterError *_Nullable))completion;
 - (void)setUpCaptureSessionForAudio;
 
+// UltraWide用
+- (void)switchToUltraWideCameraAndAdjustZoom;
+
+// Wide用
+- (void)switchToWideCameraAndResetZoom;
 @end
 
 NS_ASSUME_NONNULL_END
