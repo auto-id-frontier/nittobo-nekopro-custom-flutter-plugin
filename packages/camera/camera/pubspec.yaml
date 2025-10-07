@@ -22,9 +22,13 @@ flutter:
 
 dependencies:
   camera_android:
-    path: ../camera_android
+      url: https://github.com/geelive/urinalysis_app_for_fork.git
+      ref: camera_v0.10.6
+      path: packages/camera/camera_android
   camera_avfoundation:
-    path: ../camera_avfoundation
+      url: https://github.com/geelive/urinalysis_app_for_fork.git
+      ref: camera_v0.10.6
+      path: packages/camera/camera_avfoundation
   flutter:
     sdk: flutter
   flutter_plugin_android_lifecycle: ^2.0.2
